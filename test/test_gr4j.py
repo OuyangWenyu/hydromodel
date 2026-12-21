@@ -10,6 +10,7 @@ Copyright (c) 2023-2024 Wenyu Ouyang. All rights reserved.
 
 import numpy as np
 import pytest
+from hydromodel.models.model_config import MODEL_PARAM_DICT
 from hydromodel.models.gr4j import (
     calculate_precip_store,
     calculate_evap_store,
@@ -102,6 +103,57 @@ def test_routing():
     assert r.shape == (2,)
     assert np.all(q >= 0)
     assert np.all(r >= 0)
+
+
+def test_gr4j_splits_effective_rainfall_between_unit_hydrographs():
+    """Recover both shares from a one-day water balance with no exchange."""
+    rain, x1, x3, x4 = 80.0, 400.0, 120.0, 2.0
+    flow, _, s, r = gr4j(
+        np.array([[[rain, 0.0]]]),
+        np.array([[x1, 0.0, x3, x4]]),
+        warmup_length=0,
+        normalized_params=False,
+        return_state=True,
+        param_config=MODEL_PARAM_DICT,
+    )
+    # With no evaporation, Pr is the water that left the production store.
+    pr = 0.5 * x1 + rain - s.item()
+    assert pr > 0
+    # On day one UH1 and UH2 deliver (1/X4)^2.5 and half that fraction.
+    uh1 = (1.0 / x4) ** 2.5
+    uh2 = 0.5 * uh1
+    # Invert the routing store outflow law to separate QR and QD.
+    r_before_release = r.item() / (1.0 - (r.item() / x3) ** 4) ** 0.25
+    q9 = r_before_release - 0.5 * x3
+    q1 = flow.item() - (r_before_release - r.item())
+    np.testing.assert_allclose(
+        [q9 / (pr * uh1), q1 / (pr * uh2)], [0.9, 0.1], atol=1e-12, rtol=0
+    )
+
+
+def test_gr4j_keeps_delayed_runoff_across_warmup():
+    """A storm on the last warmup day contributes to later discharge."""
+    forcing = np.zeros((8, 2, 2))
+    forcing[1, :, 0] = [80.0, 40.0]
+    forcing[4, :, 1] = 2.0
+    parameters = np.array([[400.0, 0.0, 120.0, 2.0], [300.0, -1.0, 90.0, 1.6]])
+
+    def simulate(warmup):
+        return gr4j(
+            forcing,
+            parameters,
+            warmup_length=warmup,
+            normalized_params=False,
+            return_state=True,
+            param_config=MODEL_PARAM_DICT,
+        )
+
+    full_q, full_et, full_s, full_r = simulate(0)
+    q, et, s, r = simulate(2)
+    np.testing.assert_allclose(q, full_q[2:], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(et, full_et[2:], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(s, full_s, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(r, full_r, rtol=0, atol=1e-12)
 
 
 def test_gr4j_model():

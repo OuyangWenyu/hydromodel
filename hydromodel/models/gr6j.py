@@ -163,6 +163,10 @@ def uh_gr6j(x4):
     return uh1_ordinates, uh2_ordinates
 
 
+def _exchange(r1, x2, x3, x5):
+    return x2 * (r1 / x3 - x5)
+
+
 def routing_store(
     q9: np.array,
     q1: np.array,
@@ -191,7 +195,7 @@ def routing_store(
         r1 = 0.7 * x3
     # r_level should not be larger than self.x3
     r1 = np.clip(r1, a_min=np.full(r1.shape, 0.0), a_max=x3)
-    groundwater_ex = x2 * r1 / x3 - x2 * x5
+    groundwater_ex = _exchange(r1, x2, x3, x5)
     r1_updated = np.maximum(
         np.full(r1.shape, 0.0), r1 + q9 * (1 - SC) + groundwater_ex
     )
@@ -215,22 +219,17 @@ def exponential_store(
 
     x6
         exponential reservoir parameters
-    r_2
-        Beginning value of storage in the exponential reservoir.
+    r2
+        Signed level of the exponential store including this step's exchange.
     Returns
     -------
     """
     if r2 is None:
         r2 = 0.3 * x3
-    # r_level should not be larger than self.x3
-    r2 = np.clip(r2, a_min=np.full(r2.shape, 0.0), a_max=x3)
-    r2 = q9 * SC + r2
-    qr2 = x6 * np.log(1 + np.exp(r2 / x6))
-    r2_updated = r2 - qr2
-
-    r2_updated = np.maximum(r2_updated, np.zeros_like(r2_updated))
-
-    return qr2, r2_updated
+    # The exponential store can retain a deficit. Evaluate both softplus
+    # expressions stably even when a large pulse meets a small X6.
+    level = (r2 + q9 * SC) / x6
+    return x6 * np.logaddexp(0, level), -x6 * np.logaddexp(0, -level)
 
 
 def gr6j(
@@ -252,7 +251,7 @@ def gr6j(
         2-dim variable -- [basin, parameter]:
         the parameters are x1, x2, x3, x4, x5, x6
     warmup_length
-        length of warmup period
+        Number of leading days to simulate but omit from both time series.
     return_state
         if True, return state values, mainly for warmup periods
     normalized_params : Union[bool, str], optional
@@ -282,29 +281,16 @@ def gr6j(
     x4 = processed_params[:, 3]
     x5 = processed_params[:, 4]
     x6 = processed_params[:, 5]
-    if warmup_length > 0:
-        # set no_grad for warmup periods
-        p_and_e_warmup = p_and_e[0:warmup_length, :, :]
-        _, _, s0, r1, r2 = gr6j(
-            p_and_e_warmup,
-            parameters,
-            warmup_length=0,
-            return_state=True,
-            **kwargs,
-        )
-    else:
-        s0 = 0.5 * x1
-        r1 = 0.5 * x3
-        r2 = 0.3 * x3
-    inputs = p_and_e[warmup_length:, :, :]
+    # Convolve the whole record so warmup runoff can arrive later.
+    s = 0.5 * x1
+    r1 = 0.5 * x3
+    r2 = 0.3 * x3
+    inputs = p_and_e
     streamflow_ = np.full(inputs.shape[:2], 0.0)
     prs = np.full(inputs.shape[:2], 0.0)
     ets = np.full(inputs.shape[:2], 0.0)
     for i in range(inputs.shape[0]):
-        if i == 0:
-            pr, et, s = production(inputs[i, :, :], x1, s0)
-        else:
-            pr, et, s = production(inputs[i, :, :], x1, s)
+        pr, et, s = production(inputs[i, :, :], x1, s)
         prs[i, :] = pr
         ets[i, :] = et
     prs_x = np.expand_dims(prs, axis=2)
@@ -312,18 +298,21 @@ def gr6j(
     q9 = np.full([inputs.shape[0], inputs.shape[1], 1], 0.0)
     q1 = np.full([inputs.shape[0], inputs.shape[1], 1], 0.0)
     for j in range(inputs.shape[1]):
-        q9[:, j : j + 1, :] = uh_conv(
+        q9[:, j : j + 1, :] = 0.9 * uh_conv(
             prs_x[:, j : j + 1, :], conv_q9[j].reshape(-1, 1, 1)
         )
-        q1[:, j : j + 1, :] = uh_conv(
+        q1[:, j : j + 1, :] = 0.1 * uh_conv(
             prs_x[:, j : j + 1, :], conv_q1[j].reshape(-1, 1, 1)
         )
 
     SC = 0.4  # 分配系数
     for i in range(inputs.shape[0]):
+        # All three branches use exchange based on the previous R1.
+        exchange = _exchange(r1, x2, x3, x5)
         q, r1 = routing_store(q9[i, :, 0], q1[i, :, 0], x2, x3, x5, SC, r1)
-        qr2, r2 = exponential_store(q9[i, :, 0], x3, x6, SC, r2)
+        qr2, r2 = exponential_store(q9[i, :, 0], x3, x6, SC, r2 + exchange)
 
         streamflow_[i, :] = qr2 + q
-    streamflow = np.expand_dims(streamflow_, axis=2)
+    streamflow = streamflow_[warmup_length:, :, None]
+    ets = ets[warmup_length:]
     return (streamflow, ets, s, r1, r2) if return_state else (streamflow, ets)

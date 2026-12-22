@@ -17,13 +17,13 @@ jobs:
             fail-fast: false
             matrix:
                 os: [ubuntu-latest, windows-latest, macOS-latest]
-                python-version: ["3.10", "3.11", "3.12"]
-                exclude:
-                  # Skip some combinations to reduce CI time
-                  - os: windows-latest
-                    python-version: "3.10"
-                  - os: macOS-latest
-                    python-version: "3.10"
+                python-version: ["3.11", "3.12"]
+                include:
+                  - os: ubuntu-latest
+                    python-version: "3.13"
+
+        env:
+            UV_PYTHON: ${{ matrix.python-version }}
 
         steps:
             - uses: actions/checkout@v4
@@ -33,12 +33,8 @@ jobs:
               with:
                   version: "latest"
 
-            - name: Setup Python and create virtual environment
-              run: |
-                  uv python install ${{ matrix.python-version }}
-                  uv venv
-
-
+            - name: Install the matrix interpreter
+              run: uv python install ${{ matrix.python-version }}
 
             - name: Clean old uv cache and env (Windows)
               if: runner.os == 'Windows'
@@ -64,6 +60,10 @@ jobs:
                   # instead of local editable paths (dev-only).
                   python -c "import io,re; p='pyproject.toml'; s=io.open(p,encoding='utf-8').read(); s=re.sub(r'^hydrodatasource = .*$', '# hydrodatasource = <PyPI in CI>', s, flags=re.M); s=re.sub(r'^hydrodataset = .*$', '# hydrodataset = <PyPI in CI>', s, flags=re.M); io.open(p,'w',encoding='utf-8').write(s)"
                   uv sync --all-extras
+
+            - name: Verify the test interpreter
+              run: |
+                  uv run --no-sync python -c "import os, sys; actual = '.'.join(map(str, sys.version_info[:2])); print(sys.version); assert actual == os.environ['UV_PYTHON']"
 
             - name: Create hydro_setting.yml (Ubuntu)
               if: matrix.os == 'ubuntu-latest'

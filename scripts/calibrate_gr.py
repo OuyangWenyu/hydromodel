@@ -15,12 +15,6 @@ import argparse
 import sys
 from pathlib import Path
 
-from hydromodel.configs.config_manager import (
-    load_config_from_file,
-    validate_config,
-)
-from hydromodel.trainers.unified_calibrate import calibrate
-
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -55,6 +49,13 @@ Example:
 
 def main():
     args = parse_args()
+
+    # Let argparse handle --help before loading the scientific stack.
+    from hydromodel.configs.config_manager import (
+        load_config_from_file,
+        validate_config,
+    )
+    from hydromodel.trainers.unified_calibrate import calibrate
 
     # Load config
     config = load_config_from_file(args.config)

@@ -113,11 +113,12 @@ def routing(
         r_level = np.full_like(x2, 0.4 * x2)
 
     r_level = np.clip(r_level, a_min=np.full(r_level.shape, 0.0), a_max=x2)
-    f = x2 * (r_level / x2) ** 4
+    f = x1 * (r_level / x2) ** 4
     r_star = np.maximum(np.full(r_level.shape, 0.0), r_level + q9 + f)
 
-    qr = r_star - (r_star**-4 + x2**-4) ** (-1 / 4)
-    r_updated = r_star - qr
+    # Equivalent release law, also defined for an empty routing store.
+    r_updated = r_star / (1.0 + (r_star / x2) ** 4) ** 0.25
+    qr = r_star - r_updated
 
     qd = np.maximum(np.full(f.shape, 0.0), q1 + f)
     q = qr + qd
@@ -143,7 +144,7 @@ def gr3j(
         2-dim variable -- [basin, parameter]:
         the parameters are x1, x2, x3
     warmup_length
-        length of warmup period
+        Number of leading days to simulate but omit from both time series.
     return_state
         if True, return state values, mainly for warmup periods
     normalized_params : Union[bool, str], optional
@@ -173,36 +174,19 @@ def gr3j(
     x3 = processed_params[:, 2]
 
     # 改进预热处理，避免递归调用
-    if warmup_length > 0:
-        # set no_grad for warmup periods
-        p_and_e_warmup = p_and_e[0:warmup_length, :, :]
-        _, _, s0, r0 = gr3j(
-            p_and_e_warmup,
-            parameters,
-            warmup_length=0,
-            return_state=True,
-            **kwargs,
-        )
-    else:
-        m = 1  # 最开始的月份
-        r0 = x2 * (
-            0.40 + 0.20 * np.sin(np.pi / 6 * (5 - m))
-        )  # 产流水库初始状态
-        s0 = 330 * (
-            0.65 + 0.20 * np.sin(np.pi / 6 * (5 - m))
-        )  # 汇流水库初始状态
-
-    inputs = p_and_e[warmup_length:, :, :]
+    # Convolve the whole record so warmup runoff can arrive later.
+    # Retain the model's January initialization for every basin.
+    offset = 0.20 * np.sin(np.pi / 6 * (5 - 1))
+    r = x2 * (0.40 + offset)
+    s = np.full(x2.shape, 330.0 * (0.65 + offset))
+    inputs = p_and_e
     streamflow_ = np.full(inputs.shape[:2], 0.0)
     prs = np.full(inputs.shape[:2], 0.0)
     ets = np.full(inputs.shape[:2], 0.0)
 
     # 产流计算
     for i in range(inputs.shape[0]):
-        if i == 0:
-            pr, et, s = production(inputs[i, :, :], x2, s0)
-        else:
-            pr, et, s = production(inputs[i, :, :], x2, s)
+        pr, et, s = production(inputs[i, :, :], x2, s)
         prs[i, :] = pr
         ets[i, :] = et
 
@@ -224,11 +208,9 @@ def gr3j(
 
     # 汇流计算
     for i in range(inputs.shape[0]):
-        if i == 0:
-            q, r = routing(q9[i, :, 0], q1[i, :, 0], x1, x2, r0)
-        else:
-            q, r = routing(q9[i, :, 0], q1[i, :, 0], x1, x2, r)
+        q, r = routing(q9[i, :, 0], q1[i, :, 0], x1, x2, r)
         streamflow_[i, :] = q
 
-    streamflow = np.expand_dims(streamflow_, axis=2)
+    streamflow = streamflow_[warmup_length:, :, None]
+    ets = ets[warmup_length:]
     return (streamflow, ets, s, r) if return_state else (streamflow, ets)

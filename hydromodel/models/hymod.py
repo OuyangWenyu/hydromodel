@@ -66,6 +66,7 @@ def hymod(
             parameters,
             warmup_length=0,
             return_state=True,
+            normalized_params=normalized_params,
             **kwargs,
         )
     else:

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- GR3J, GR5J and GR6J keep delayed runoff across warmup. GR3J uses X1 for
+  groundwater exchange. GR5J splits the output of its symmetric unit
+  hydrograph 90/10. GR6J routes 90/10 to UH1 and UH2 and retains the
+  signed exponential store level and its exchange. Re-run simulations
+  and recalibrate previously fitted parameters.
+- GR4J now routes 90% of effective rainfall through UH1 and 10% through
+  UH2. Previously each received the entire amount. The model also retains
+  delayed runoff across the warmup boundary. Re-run GR4J simulations and
+  recalibrate parameters fitted with the previous implementation.
+- HYMOD and GR3J now honor the requested `normalized_params` mode during
+  warmup. Pass `False` for physical parameters, especially when every value
+  lies in [0, 1]. The default `"auto"` detection is unchanged.
+
 ## Unreleased (refactor/remove-data-resolver-use-opendataset) - 2026-08-17
 
 **New features:**

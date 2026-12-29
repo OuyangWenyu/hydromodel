@@ -103,7 +103,18 @@ def test_exponential_store():
     assert qr2.shape == (2,)
     assert r2_updated.shape == (2,)
     assert np.all(qr2 >= 0)
-    assert np.all(r2_updated >= 0)
+    # GR6J carries a signed level. Check release and water balance.
+    before = r2 + 0.2 * q9
+    np.testing.assert_allclose(qr2, x6 * np.log1p(np.exp(before / x6)))
+    np.testing.assert_allclose(r2_updated, before - qr2, atol=1e-12)
+    assert np.all(r2_updated < 0)
+
+    with np.errstate(over="raise"):
+        pulse, state = exponential_store(
+            np.array([2500.0]), np.array([100.0]), np.ones(1), r2=np.zeros(1)
+        )
+    np.testing.assert_allclose(pulse, [1000.0])
+    np.testing.assert_allclose(state, [0.0], atol=1e-12)
 
 
 def test_gr6j_model(setup_data):

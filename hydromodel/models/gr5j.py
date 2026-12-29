@@ -217,7 +217,7 @@ def gr5j(
         2-dim variable -- [basin, parameter]:
         the parameters are x1, x2, x3, x4, x5
     warmup_length
-        length of warmup period
+        Number of leading days to simulate but omit from both time series.
     return_state
         if True, return state values, mainly for warmup periods
     normalized_params : Union[bool, str], optional
@@ -246,46 +246,28 @@ def gr5j(
     x3 = processed_params[:, 2]
     x4 = processed_params[:, 3]
     x5 = processed_params[:, 4]
-    if warmup_length > 0:
-        # set no_grad for warmup periods
-        p_and_e_warmup = p_and_e[0:warmup_length, :, :]
-        _, _, s0, r0 = gr5j(
-            p_and_e_warmup,
-            parameters,
-            warmup_length=0,
-            return_state=True,
-            **kwargs,
-        )
-    else:
-        s0 = 0.5 * x1
-        r0 = 0.5 * x3
-    inputs = p_and_e[warmup_length:, :, :]
+    # Convolve the whole record so warmup runoff can arrive later.
+    s = 0.5 * x1
+    r = 0.5 * x3
+    inputs = p_and_e
     streamflow_ = np.full(inputs.shape[:2], 0.0)
     prs = np.full(inputs.shape[:2], 0.0)
     ets = np.full(inputs.shape[:2], 0.0)
     for i in range(inputs.shape[0]):
-        if i == 0:
-            pr, et, s = production(inputs[i, :, :], x1, s0)
-        else:
-            pr, et, s = production(inputs[i, :, :], x1, s)
+        pr, et, s = production(inputs[i, :, :], x1, s)
         prs[i, :] = pr
         ets[i, :] = et
-    prs_x = np.expand_dims(prs, axis=2)
-    conv_q9, conv_q1 = uh_gr5j(x4)
-    q9 = np.full([inputs.shape[0], inputs.shape[1], 1], 0.0)
-    q1 = np.full([inputs.shape[0], inputs.shape[1], 1], 0.0)
+    # GR5J (Le Moine, airGR) uses a single symmetric UH2. The two
+    # pathways receive different fractions of the same delayed water.
+    _, uh2 = uh_gr5j(x4)
+    delayed = np.empty_like(prs)
     for j in range(inputs.shape[1]):
-        q9[:, j : j + 1, :] = uh_conv(
-            prs_x[:, j : j + 1, :], conv_q9[j].reshape(-1, 1, 1)
-        )
-        q1[:, j : j + 1, :] = uh_conv(
-            prs_x[:, j : j + 1, :], conv_q1[j].reshape(-1, 1, 1)
-        )
+        delayed[:, j] = uh_conv(prs[:, j], uh2[j])
+    q9, q1 = 0.9 * delayed, 0.1 * delayed
+
     for i in range(inputs.shape[0]):
-        if i == 0:
-            q, r = routing(q9[i, :, 0], q1[i, :, 0], x2, x3, x5, r0)
-        else:
-            q, r = routing(q9[i, :, 0], q1[i, :, 0], x2, x3, x5, r)
+        q, r = routing(q9[i], q1[i], x2, x3, x5, r)
         streamflow_[i, :] = q
-    streamflow = np.expand_dims(streamflow_, axis=2)
+    streamflow = streamflow_[warmup_length:, :, None]
+    ets = ets[warmup_length:]
     return (streamflow, ets, s, r) if return_state else (streamflow, ets)

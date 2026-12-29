@@ -32,9 +32,8 @@ from hydromodel.models.unit_hydrograph import uh_conv
 #
 # _gr4j_jit_core fuses production, UH convolution and routing into a single
 # nopython function operating on scalar parameters and 1D prcp/pet arrays for
-# one basin. The wrapper below calls it once for warmup (to obtain seeded
-# storage states) and once for the main window — no Python-level recursion,
-# no per-step Python dispatch, no np.clip/np.full allocations per step.
+# one basin. One call covers both warmup and the main window so that the
+# hydrographs as well as the stores retain their history.
 # ---------------------------------------------------------------------------
 @jit(nopython=True, cache=True)
 def _gr4j_jit_core(prcp, pet, x1, x2, x3, x4, s0, r0):
@@ -144,7 +143,8 @@ def _gr4j_jit_core(prcp, pet, x1, x2, x3, x4, s0, r0):
         prs[i] = perc + (pn - ps)
         ets[i] = es
 
-    # --- UH convolution (running sum, equivalent to np.convolve truncated) ---
+    # Each UH has unit mass. Split effective rainfall once, before applying
+    # groundwater exchange and the nonlinear store on the UH1 branch.
     q9 = np.empty(n)
     q1 = np.empty(n)
     for i in range(n):
@@ -152,13 +152,13 @@ def _gr4j_jit_core(prcp, pet, x1, x2, x3, x4, s0, r0):
         a9 = 0.0
         for k in range(kmax):
             a9 += uh1[k] * prs[i - k]
-        q9[i] = a9
+        q9[i] = 0.9 * a9
 
         kmax = n_uh2 if i + 1 > n_uh2 else i + 1
         a1 = 0.0
         for k in range(kmax):
             a1 += uh2[k] * prs[i - k]
-        q1[i] = a1
+        q1[i] = 0.1 * a1
 
     # --- Routing loop ---
     qsim = np.empty(n)
@@ -338,7 +338,9 @@ def routing(
     Parameters
     ----------
     q9
+        UH1 outflow from 90% of effective rainfall.
     q1
+        UH2 outflow from 10% of effective rainfall.
     x2
         Catchment water exchange parameter
     x3
@@ -384,7 +386,7 @@ def gr4j(
         2-dim variable -- [basin, parameter]:
         the parameters are x1, x2, x3 and x4
     warmup_length
-        length of warmup period
+        Number of leading days to simulate but omit from both output series.
     return_state
         if True, return state values, mainly for warmup periods
     normalized_params
@@ -395,8 +397,9 @@ def gr4j(
 
     Returns
     -------
-    Union[np.array, tuple]
-        streamflow or (streamflow, states)
+    tuple
+        Streamflow and evaporation from the production store after warmup.
+        If return_state is True, also return the final levels of both stores.
     """
     model_param_dict = get_model_param_config("gr4j", kwargs)
     param_ranges = model_param_dict["param_range"]
@@ -426,36 +429,13 @@ def gr4j(
         prcp = np.ascontiguousarray(p_and_e[:, j, 0], dtype=np.float64)
         pet = np.ascontiguousarray(p_and_e[:, j, 1], dtype=np.float64)
 
-        if warmup_length > 0:
-            # Warm up by running the same core over the warmup window; we keep
-            # only the final storage states. No Python-level recursion into
-            # gr4j() — this used to double the work per evaluation.
-            _, _, s_warm, r_warm = _gr4j_jit_core(
-                prcp[:warmup_length],
-                pet[:warmup_length],
-                x1,
-                x2,
-                x3,
-                x4,
-                0.5 * x1,
-                0.5 * x3,
-            )
-            s_init, r_init = s_warm, r_warm
-        else:
-            s_init, r_init = 0.5 * x1, 0.5 * x3
-
+        # Route the entire series once. Water released during warmup can
+        # still reach the outlet during the scoring period.
         qsim_j, ets_j, s_end, r_end = _gr4j_jit_core(
-            prcp[warmup_length:],
-            pet[warmup_length:],
-            x1,
-            x2,
-            x3,
-            x4,
-            s_init,
-            r_init,
+            prcp, pet, x1, x2, x3, x4, 0.5 * x1, 0.5 * x3
         )
-        streamflow_[:, j] = qsim_j
-        ets_out[:, j] = ets_j
+        streamflow_[:, j] = qsim_j[warmup_length:]
+        ets_out[:, j] = ets_j[warmup_length:]
         s_final[j] = s_end
         r_final[j] = r_end
 

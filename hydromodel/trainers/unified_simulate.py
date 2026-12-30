@@ -501,6 +501,8 @@ class UnifiedSimulator:
         warmup_length: int,
         return_intermediate: bool,
         return_warmup_states: bool,
+        event_segments=None,
+        qsim_only=False,
         **kwargs,
     ) -> Dict[str, Any]:
         """Special simulation for event data with traditional models."""
@@ -523,12 +525,18 @@ class UnifiedSimulator:
             flood_event_array = inputs[
                 :, basin_idx, 2
             ]  # feature index 2 is flood_event marker
-            event_segments = find_flood_event_segments_as_tuples(
-                flood_event_array, warmup_length
-            )
+            # Explicit boundaries preserve adjacent floods even with no warmup.
+            segments = event_segments
+            if segments is None:
+                segments = find_flood_event_segments_as_tuples(
+                    flood_event_array, warmup_length
+                )
             import logging
+
             logger = logging.getLogger(__name__)
-            logger.info(f"Found {len(event_segments)} event segments in basin {basin_idx}")
+            logger.info(
+                "Found %d event segments in basin %d", len(segments), basin_idx
+            )
 
             basin_params = self.param_values
 
@@ -538,7 +546,7 @@ class UnifiedSimulator:
                 extended_end,
                 original_start,
                 original_end,
-            ) in enumerate(event_segments):
+            ) in enumerate(segments):
                 # Extract event data (including warmup period)
                 # Only extract first 3 features [prcp, pet, marker], exclude event_id
                 event_inputs = inputs[
@@ -580,6 +588,16 @@ class UnifiedSimulator:
                 event_dict = self._process_model_result(
                     event_result, output_names, return_warmup_states
                 )
+                # ET and state arrays can have a different length from runoff.
+                if qsim_only:
+                    flow = event_dict["qsim"]
+                    if flow.ndim == 2:
+                        flow = flow[..., None]
+                    if flow.shape != (original_end - original_start + 1, 1, 1):
+                        raise ValueError(
+                            "qsim must cover exactly the flood days"
+                        )
+                    event_dict = {"qsim": flow}
 
                 # Store warmup states for later use (only from first event)
                 if j == 0 and "warmup_states" in event_dict:

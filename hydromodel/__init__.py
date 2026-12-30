@@ -47,6 +47,12 @@ except ImportError:
     pass
 
 _LAZY_EXPORTS = {
+    "prepare_event_batch": (
+        "hydromodel.trainers.events",
+        "prepare_event_batch",
+    ),
+    "calibrate_events": ("hydromodel.trainers.events", "calibrate_events"),
+    "simulate_event": ("hydromodel.trainers.events", "simulate_event"),
     "calibrate": ("hydromodel.trainers.unified_calibrate", "calibrate"),
     "simulate": ("hydromodel.trainers.unified_simulate", "simulate"),
     "UnifiedSimulator": (

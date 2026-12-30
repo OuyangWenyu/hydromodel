@@ -61,7 +61,8 @@ def prepare_event_batch(
     """Pack selected floods in order, including independent history.
 
     Supply one-dimensional daily arrays in mm/day. Each event mapping has
-    event_id, start_date and end_date (both inclusive). Historical observations
+    event_id, start_date and end_date (both inclusive). Scored days must be
+    disjoint, but warmup may reuse any earlier days. Historical observations
     are never used. Omit qobs for simulation without fitting.
     """
     warmup = index(warmup_length)
@@ -83,6 +84,7 @@ def prepare_event_batch(
         raise ValueError("All daily series must match time")
 
     segments, blocks = [], {}
+    scored = np.zeros(dates.size, dtype=bool)
     offset = 0
     for event in events:
         key = event["event_id"]
@@ -106,6 +108,9 @@ def prepare_event_batch(
             or (np.diff(dates[left : end + 1]) != np.timedelta64(1, "D")).any()
         ):
             raise ValueError(f"{key}: incomplete daily flood or warmup")
+        if scored[start : end + 1].any():
+            raise ValueError(f"{key}: scoring dates overlap another flood")
+        scored[start : end + 1] = True
         indices = np.arange(left, end + 1)
         for values in (rain, evap):
             block = values[indices]
@@ -198,6 +203,16 @@ class _EventCalibrator(UnifiedCalibrator):
         return loss
 
 
+def _normalized_options(options):
+    """The search and event replay both supply values in [0, 1]."""
+    options = dict(options or {})
+    mode = options.get("normalized_params", True)
+    if mode is not True and mode != "auto":
+        raise ValueError("Event parameters require normalized_params=True")
+    options["normalized_params"] = True
+    return options
+
+
 def calibrate_events(
     batch,
     model_name,
@@ -220,7 +235,8 @@ def calibrate_events(
     The returned model_config can be passed directly to simulate_event.
     """
     rep, ngs = index(rep), index(ngs)
-    model = dict(model_options or {}, name=model_name)
+    model = _normalized_options(model_options)
+    model["name"] = model_name
     setup = _EventCalibrator(
         batch, model, param_range_file, rep, on_evaluation
     )
@@ -291,9 +307,8 @@ def simulate_event(batch, event_id, model_config, *, rainfall=None):
         ):
             raise ValueError(f"{event_id}: invalid flood rainfall")
         inputs[warmup:, 0, 0] = rain
-    spec = get_model_param_config(
-        model_config["model_name"], model_config.get("model_params")
-    )
+    options = _normalized_options(model_config.get("model_params"))
+    spec = get_model_param_config(model_config["model_name"], options)
     params = model_config["parameters"]
     names = spec["param_name"]
     if set(params) != set(names):
@@ -302,7 +317,8 @@ def simulate_event(batch, event_id, model_config, *, rainfall=None):
     if not all(0 <= value <= 1 for value in ordered.values()):
         raise ValueError("Expected finite normalized parameters in [0, 1]")
     simulator = UnifiedSimulator(
-        dict(model_config, parameters=ordered), batch.basin_config
+        dict(model_config, parameters=ordered, model_params=options),
+        batch.basin_config,
     )
     result = simulator.simulate(
         inputs,

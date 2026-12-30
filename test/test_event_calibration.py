@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from hydromodel import calibrate_events, prepare_event_batch, simulate_event
+from hydromodel.models.gr4j import gr4j
 from hydromodel.models.model_config import MODEL_PARAM_DICT
 from hydromodel.trainers.unified_calibrate import UnifiedCalibrator
 
@@ -41,6 +42,34 @@ def test_shared_history_is_packed_twice_and_never_scored(daily):
     q = batch.observations[:, 0, 0]
     np.testing.assert_array_equal(np.isfinite(q), batch.scoring_mask)
     np.testing.assert_array_equal(q[-5:], daily["qobs"][10:15])
+
+
+@pytest.mark.parametrize(
+    "start, end", [(14, 15), (16, 18), (15, 21), (12, 23)]
+)
+def test_scoring_days_cannot_be_reused(daily, start, end):
+    # B spans days 15..21. IDs alone cannot detect shared observations.
+    daily["events"][1].update(
+        start_date=daily["time"][start], end_date=daily["time"][end]
+    )
+    with pytest.raises(ValueError, match="A.*overlap"):
+        prepare_event_batch(**daily)
+
+
+def test_event_parameters_are_always_normalized(daily):
+    batch = prepare_event_batch(**daily)
+    with pytest.raises(ValueError, match="normalized_params"):
+        calibrate_events(
+            batch, "hymod", rep=24, model_options={"normalized_params": False}
+        )
+    fit = calibrate_events(
+        batch, "hymod", rep=24, model_options={"normalized_params": "auto"}
+    )
+    model = fit["model_config"]
+    assert model["model_params"]["normalized_params"] is True
+    model["model_params"]["normalized_params"] = False
+    with pytest.raises(ValueError, match="normalized_params"):
+        simulate_event(batch, "B", model)
 
 
 @pytest.mark.parametrize(
@@ -145,6 +174,17 @@ def test_scenario_replaces_only_event_rain_and_preserves_ranges(
     control = simulate_event(source, "B", model)
     np.testing.assert_array_equal(source.inputs, before)
     np.testing.assert_array_equal(control["qsim"], fit["qsim"][:7])
+    # Independently replay the reported physical values, including the
+    # custom x1 range and the same ten pre-event days.
+    physical = fit["best_params_denormalized"]["gr4j"]
+    params = np.array([[physical[name] for name in contract["param_name"]]])
+    runoff, _ = gr4j(
+        source.inputs[:17, :, :2],
+        params,
+        warmup_length=source.warmup_length,
+        normalized_params=False,
+    )
+    np.testing.assert_allclose(runoff[:, 0, 0], control["qsim"], rtol=1e-12)
     np.testing.assert_array_equal(aug["pet"], daily["pet"][15:22])
     np.testing.assert_array_equal(aug["time"], control["time"])
     np.testing.assert_array_equal(aug["precipitation"], rain)

@@ -75,8 +75,10 @@ np.testing.assert_array_equal(
   Rain, PET, observed runoff and simulated runoff use mm/day. Convert discharge
   in m³/s to mm/day once using `qobs = discharge * 86.4 / area_km2`.
   Provide `basin_config` and `model_options` as required by the chosen model.
-- Both event endpoints are inclusive. Each event needs its full preceding
-  history of rain and PET. Overlapping history is replayed independently.
+- Both event endpoints are inclusive. A day can be scored in only one flood,
+  even when events are supplied out of order. Each flood needs its full
+  preceding history of rain and PET. Warmup may overlap other warmups or
+  earlier scored periods. Each flood replays its history independently.
   Complete, varying observations are needed only on scored days. Omit `qobs`
   to run scenarios with an existing model configuration.
 - The native SCE-UA search minimizes negative median NSE. The returned
@@ -91,8 +93,10 @@ np.testing.assert_array_equal(
   partway through a complex. No additional simulations are needed for scoring.
 - The returned `time`, `event_ids`, `qobs` and `qsim` are aligned in input event
   order and exclude warmup. Use `model_config` for replay. It includes the
-  normalized parameter values and their ranges. Physical values are available
-  in `best_params_denormalized`.
+  normalized parameter values and their ranges. Calibration and replay use
+  `normalized_params=True` even if the caller specifies `"auto"`. Passing
+  `False` raises an error. For direct model calls on the physical scale, use
+  `best_params_denormalized` with the model's `normalized_params=False`.
 - Supply exactly one rainfall value per flood day for a scenario. Historical
   rain and all PET stay unchanged. Scenario generation and train/validation
   selection are caller responsibilities. Only observed data should be used

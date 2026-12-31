@@ -84,6 +84,39 @@ class ModelSetupBase(ABC):
         pass
 
 
+class _EventNSE:
+    """Cache observed variances once and score every selected flood equally."""
+
+    def __init__(self, observations, segments, ids):
+        if not segments:
+            raise ValueError("No flood segments to score")
+        self.segments = segments
+        self.windows = []
+        self.obs = []
+        variances = []
+        for key, (_, _, start, end) in zip(ids, segments, strict=True):
+            window = slice(start, end + 1)
+            q = observations[window, 0, 0]
+            if not np.isfinite(q).all() or (q < 0).any() or q.min() == q.max():
+                raise ValueError(
+                    f"{key}: NSE requires finite, nonnegative, varying qobs"
+                )
+            self.windows.append(window)
+            self.obs.append(q)
+            variances.append(np.square(q - q.mean()).sum())
+        self.variances = np.asarray(variances)
+
+    def score(self, simulation):
+        errors = [
+            np.square(simulation[window, 0, 0] - q).sum()
+            for window, q in zip(self.windows, self.obs, strict=True)
+        ]
+        scores = 1.0 - np.asarray(errors) / self.variances
+        if not np.isfinite(scores).all():
+            raise ValueError("Every flood must have a finite NSE")
+        return scores
+
+
 class UnifiedCalibrator(ModelSetupBase):
     """
     Completely unified setup for all hydrological models using the MODEL_DICT interface.
@@ -104,6 +137,7 @@ class UnifiedCalibrator(ModelSetupBase):
         model_config,
         loss_config,
         training_config=None,
+        event_batch=None,
         **kwargs,
     ):
         # Get warmup length from data config
@@ -136,7 +170,13 @@ class UnifiedCalibrator(ModelSetupBase):
             self.output_variable = "qsim"
 
         # Load data using unified data loader
-        self.data_loader = UnifiedDataLoader(data_config)
+        self.event_batch = event_batch
+        self.event_objective = None
+        self.data_loader = (
+            event_batch
+            if event_batch is not None
+            else UnifiedDataLoader(data_config)
+        )
         self.p_and_e_full, qobs_full = self.data_loader.load_data()
 
         # Check if using separate data for each basin (for multi-basin flood events)
@@ -255,6 +295,7 @@ class UnifiedCalibrator(ModelSetupBase):
             basin_index: Index of the basin to calibrate (0-based)
         """
         self.basin_index = basin_index
+        self.event_objective = None
 
         # Check if using separate data
         if self.use_separate_data:
@@ -295,6 +336,33 @@ class UnifiedCalibrator(ModelSetupBase):
                     self.warmup_length :, basin_index : basin_index + 1, :
                 ]
 
+    def _prepare_event_objective(self):
+        from hydroutils.hydro_event import find_flood_event_segments_as_tuples
+
+        if not self.is_event_data or self.output_variable != "qsim":
+            raise ValueError("Event NSE requires flood inputs and qsim")
+        if self.loss_config["obj_func"] != "neg_nashsutcliffe":
+            raise ValueError("Event calibration supports NSE only")
+        aggregation = self.loss_config.get("aggregation", "median_per_event")
+        if aggregation != "median_per_event":
+            raise ValueError("Event NSE requires median_per_event aggregation")
+        if self.event_batch is not None:
+            segments = self.event_batch.segments
+            ids = self.event_batch.event_ids
+        else:
+            if self.p_and_e.shape[2] < 3:
+                raise ValueError("Event NSE requires flood markers")
+            segments = find_flood_event_segments_as_tuples(
+                self.p_and_e[:, 0, 2], self.warmup_length
+            )
+            if any(
+                first - left != self.warmup_length
+                for left, _, first, _ in segments
+            ):
+                raise ValueError("Incomplete warmup for marked flood")
+            ids = range(len(segments))
+        self.event_objective = _EventNSE(self.true_obs, segments, ids)
+
     def simulate(self, params: np.ndarray) -> np.ndarray:
         """Run model simulation using pre-initialized UnifiedSimulator."""
         # Traditional models: preserve parameter order and keep normalized values in [0,1]
@@ -308,11 +376,23 @@ class UnifiedCalibrator(ModelSetupBase):
         # Update parameters in existing simulator (much more efficient than recreating)
         self.simulator.update_parameters(ordered_params)
 
-        # Run simulation with flexible interface
+        options = {}
+        if self.loss_config.get("type") == "event" and not callable(
+            self.loss_config["obj_func"]
+        ):
+            if self.event_objective is None:
+                self._prepare_event_objective()
+            options = dict(
+                event_segments=self.event_objective.segments,
+                qsim_only=True,
+                return_intermediate=False,
+            )
+
         results = self.simulator.simulate(
             inputs=self.p_and_e,
             warmup_length=self.warmup_length,
             is_event_data=self.is_event_data,
+            **options,
         )
 
         # Extract simulation output based on configured variable
@@ -356,11 +436,12 @@ class UnifiedCalibrator(ModelSetupBase):
             return obj_func(observation, simulation)
         if self.loss_config["type"] == "time_series":
             return LOSS_DICT[obj_func](observation, simulation)
-        else:
-            # TODO: Implement event-based objective function
-            raise NotImplementedError(
-                "Event-based objective function not implemented yet"
-            )
+        if self.loss_config["type"] == "event":
+            if self.event_objective is None:
+                self._prepare_event_objective()
+            scores = self.event_objective.score(simulation)
+            return -float(np.median(scores))
+        raise NotImplementedError("Unsupported loss type")
 
 
 def calibrate(config, **kwargs) -> Dict[str, Any]:
@@ -937,23 +1018,30 @@ def _calibrate_with_sceua(model_setup, algorithm_config, output_dir, basin_id):
     # SCE-UA iterations are complex to estimate, use rep as approximation
     spot_setup = UnifiedSpotSetup(model_setup, rep)
 
-    os.makedirs(output_dir, exist_ok=True)
-    dbname = os.path.join(output_dir, f"{basin_id}_sceua")
-
+    # The array-based event API retains the winning run in full precision.
+    if output_dir is None:
+        storage = dict(dbformat="ram", save_sim=False)
+    else:
+        os.makedirs(output_dir, exist_ok=True)
+        storage = dict(
+            dbname=os.path.join(output_dir, f"{basin_id}_sceua"),
+            dbformat="csv",
+        )
     sampler = spotpy.algorithms.sceua(
-        spot_setup, dbname=dbname, dbformat="csv", random_state=random_seed
+        spot_setup, random_state=random_seed, **storage
     )
 
     # Run optimization with suppressed SpotPy output
     # SpotPy's internal print statements interfere with tqdm's single-line update
     # Suppress SpotPy's verbose output to prevent interference with tqdm
     # The progress bar will show all necessary information
-    with redirect_stdout(io.StringIO()):
-        sampler.sample(rep, ngs=ngs, kstop=kstop, peps=peps, pcento=pcento)
-
-    # Close progress bar explicitly
-    if hasattr(spot_setup, "pbar") and spot_setup.pbar is not None:
+    try:
+        with redirect_stdout(io.StringIO()):
+            sampler.sample(rep, ngs=ngs, kstop=kstop, peps=peps, pcento=pcento)
+    finally:
         spot_setup.pbar.close()
+    if output_dir is None:
+        return
 
     print("\n✅ SCE-UA optimization completed!\n")
 

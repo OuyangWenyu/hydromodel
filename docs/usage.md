@@ -31,8 +31,76 @@ Data → UnifiedDataLoader → calibrate() / evaluate() / simulate()
 | `evaluate()` | Model evaluation | `trainers.unified_evaluate` |
 | `simulate()` | Model simulation (new) | `trainers.unified_simulate` |
 | `UnifiedSimulator` | Direct model simulation | `trainers.unified_simulate` |
+| `prepare_event_batch()` | Pack daily floods with independent warmups | `trainers.events` |
+| `calibrate_events()` | Fit a shared parameter set using median event NSE | `trainers.events` |
+| `simulate_event()` | Replay a flood with original or alternative rain | `trainers.events` |
 
 ---
+
+## Daily flood calibration and rainfall scenarios
+
+Use these functions directly from Python with one basin and a list of selected
+training events. The example uses synthetic data. Replace the arrays and dates
+with your measurements. No study store or data loader configuration is needed.
+
+```python
+import numpy as np
+from hydromodel import prepare_event_batch, calibrate_events, simulate_event
+
+time = np.arange("2000-01-01", "2001-04-01", dtype="datetime64[D]")
+day = np.arange(len(time))
+rain = np.where(day % 3 == 0, 12.0, 0.0)
+pet = np.full(len(time), 1.5)
+qobs = 1.0 + (day % 7) / 2
+events = [
+    dict(event_id="a", start_date="2001-01-05", end_date="2001-01-16"),
+    dict(event_id="b", start_date="2001-02-10", end_date="2001-02-28"),
+]
+batch = prepare_event_batch(
+    time, rain, pet, events, basin_id="001", qobs=qobs, warmup_length=365
+)
+fit = calibrate_events(batch, "hymod", rep=32, ngs=2, random_seed=42)
+print(fit["event_nse"], fit["objective_value"], fit["evaluations"])
+model = fit["model_config"]
+original = simulate_event(batch, "a", model)
+scenario = simulate_event(
+    batch, "a", model, rainfall=1.25 * original["precipitation"]
+)
+np.testing.assert_array_equal(
+    original["qsim"], fit["qsim"][fit["event_ids"] == "a"]
+)
+```
+
+- Pass aligned one-dimensional arrays with unique increasing daily dates.
+  Rain, PET, observed runoff and simulated runoff use mm/day. Convert discharge
+  in m³/s to mm/day once using `qobs = discharge * 86.4 / area_km2`.
+  Provide `basin_config` and `model_options` as required by the chosen model.
+- Both event endpoints are inclusive. A day can be scored in only one flood,
+  even when events are supplied out of order. Each flood needs its full
+  preceding history of rain and PET. Warmup may overlap other warmups or
+  earlier scored periods. Each flood replays its history independently.
+  Complete, varying observations are needed only on scored days. Omit `qobs`
+  to run scenarios with an existing model configuration.
+- The native SCE-UA search minimizes negative median NSE. The returned
+  `objective_value` and `scores` use the original NSE direction and retain
+  negative scores. One evaluation tests a parameter set across all events.
+  Use at least `ngs * (2 * parameter_count + 1) + 1` evaluations. The example
+  budget is for exercising the interface. Record the SpotPy version and seed
+  when comparing searches. To override bounds, supply `param_range_file`.
+- The optional `on_evaluation(number, normalized_parameters)` callback runs
+  after each completed simulation and before scoring. An exception stops the
+  search. The fit retains the best proposal even if SCE-UA reaches the limit
+  partway through a complex. No additional simulations are needed for scoring.
+- The returned `time`, `event_ids`, `qobs` and `qsim` are aligned in input event
+  order and exclude warmup. Use `model_config` for replay. It includes the
+  normalized parameter values and their ranges. Calibration and replay use
+  `normalized_params=True` even if the caller specifies `"auto"`. Passing
+  `False` raises an error. For direct model calls on the physical scale, use
+  `best_params_denormalized` with the model's `normalized_params=False`.
+- Supply exactly one rainfall value per flood day for a scenario. Historical
+  rain and all PET stay unchanged. Scenario generation and train/validation
+  selection are caller responsibilities. Only observed data should be used
+  as measured labels.
 
 ## Architecture
 
